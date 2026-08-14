@@ -1,0 +1,238 @@
+import { md5Hash } from './common.js';
+
+export const AGENT_CONFIG_SCHEMA_VERSION = 3;
+export const AGENT_CONFIG_SCHEMA_HEADER = 'X-Agent-Config-Schema';
+export const AGENT_CONFIG_MD5_HEADER = 'X-Agent-Config-Md5';
+export const MAX_TRAFFIC_CORRECTION_GB = 1000000;
+
+const ALLOWED_COLLECT_INTERVALS = new Set([0, 1, 2, 5, 10]);
+const ALLOWED_REPORT_INTERVALS = new Set([30, 60, 120, 180]);
+const PING_NODE_HOST_PATTERN = /^[a-zA-Z0-9._-]+$/;
+const IPV4_PATTERN = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const IPV4_LIKE_PATTERN = /^(?:\d+\.){3}\d+$/;
+const NETWORK_INTERFACE_PATTERN = /^[A-Za-z0-9_.:-]+$/;
+
+function validateInteger(name, value, allowedValues = null, min = null, max = null) {
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    return `${name} must be an integer`;
+  }
+  if (allowedValues && !allowedValues.has(value)) {
+    return `${name} is not allowed`;
+  }
+  if (min !== null && value < min) return `${name} is below the minimum`;
+  if (max !== null && value > max) return `${name} is above the maximum`;
+  return null;
+}
+
+export function validateAgentConfigInput(input) {
+  const collectError = validateInteger(
+    'collect_interval',
+    input.collect_interval,
+    ALLOWED_COLLECT_INTERVALS
+  );
+  if (collectError) return { valid: false, error: collectError };
+
+  const reportError = validateInteger(
+    'report_interval',
+    input.report_interval,
+    ALLOWED_REPORT_INTERVALS
+  );
+  if (reportError) return { valid: false, error: reportError };
+
+  const resetError = validateInteger('reset_day', input.reset_day, null, 0, 31);
+  if (resetError) return { valid: false, error: resetError };
+
+  if (input.collect_interval > 0 && input.report_interval < input.collect_interval) {
+    return { valid: false, error: 'report_interval must be greater than or equal to collect_interval' };
+  }
+
+  if (
+    input.collect_interval > 0 &&
+    Math.ceil(input.report_interval / input.collect_interval) > 300
+  ) {
+    return { valid: false, error: 'configuration would create more than 300 samples per report' };
+  }
+
+  return {
+    valid: true,
+    config: {
+      collect_interval: input.collect_interval,
+      report_interval: input.report_interval,
+      reset_day: input.reset_day,
+      schema_version: AGENT_CONFIG_SCHEMA_VERSION
+    }
+  };
+}
+
+function storedInteger(value, allowedValues, fallback) {
+  const number = typeof value === 'number' ? value : Number(value);
+  return Number.isInteger(number) && allowedValues.has(number) ? number : fallback;
+}
+
+function isValidIpv4(host) {
+  if (!IPV4_PATTERN.test(host)) return false;
+  return host.split('.').every(part => {
+    const number = Number(part);
+    return Number.isInteger(number) && number >= 0 && number <= 255;
+  });
+}
+
+function isValidHostname(host) {
+  if (!PING_NODE_HOST_PATTERN.test(host) || host.length > 50) return false;
+  if (IPV4_LIKE_PATTERN.test(host)) return false;
+  if (host.startsWith('.') || host.endsWith('.') || host.includes('..')) return false;
+  return host.split('.').every(label => {
+    if (!label || label.length > 63) return false;
+    return /^[a-zA-Z0-9_](?:[a-zA-Z0-9_-]*[a-zA-Z0-9_])?$/.test(label);
+  });
+}
+
+export function validatePingNode(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return { valid: true, value: '' };
+  if (raw.length > 60 || raw.includes('://') || /[\s/@?#\\[\]]/.test(raw)) {
+    return { valid: false };
+  }
+
+  const colonCount = (raw.match(/:/g) || []).length;
+  if (colonCount > 1) return { valid: false };
+
+  let host = raw;
+  let port = '';
+  if (colonCount === 1) {
+    const parts = raw.split(':');
+    host = parts[0];
+    port = parts[1];
+    if (!port || !/^\d{1,5}$/.test(port)) return { valid: false };
+    const portNumber = Number(port);
+    if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535) {
+      return { valid: false };
+    }
+    port = String(portNumber);
+  }
+
+  host = host.toLowerCase();
+  if (!host) return { valid: false };
+  if (isValidIpv4(host) || isValidHostname(host)) {
+    return { valid: true, value: port ? `${host}:${port}` : host };
+  }
+  return { valid: false };
+}
+
+export function sanitizePingNode(value) {
+  const result = validatePingNode(value);
+  return result.valid ? result.value : '';
+}
+
+export function validateNetworkInterfaces(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return { valid: true, value: '' };
+  if (raw.length > 255 || /[/@?#\\[\]]/.test(raw)) {
+    return { valid: false };
+  }
+
+  const seen = new Set();
+  const interfaces = [];
+  for (const item of raw.split(',')) {
+    const name = item.trim();
+    if (!name) continue;
+    if (name.length > 64 || !NETWORK_INTERFACE_PATTERN.test(name)) {
+      return { valid: false };
+    }
+    if (!seen.has(name)) {
+      seen.add(name);
+      interfaces.push(name);
+    }
+  }
+
+  const normalized = interfaces.join(',');
+  if (normalized.length > 255) return { valid: false };
+  return { valid: true, value: normalized };
+}
+
+export function sanitizeNetworkInterfaces(value) {
+  const result = validateNetworkInterfaces(value);
+  return result.valid ? result.value : '';
+}
+
+export function isValidTrafficCorrection(value) {
+  let number;
+  if (typeof value === 'number') {
+    number = value;
+  } else if (typeof value === 'string' && /^[0-9]+(?:\.[0-9]+)?$/.test(value)) {
+    number = Number(value);
+  } else {
+    return false;
+  }
+  return Number.isFinite(number) && number >= 0 && number <= MAX_TRAFFIC_CORRECTION_GB;
+}
+
+export function normalizeTrafficCorrection(value) {
+  return isValidTrafficCorrection(value) ? Number(value) : 0;
+}
+
+export function buildAgentConfig(server, settings = null) {
+  const collectInterval = storedInteger(server?.collect_interval, ALLOWED_COLLECT_INTERVALS, 0);
+  let reportInterval = storedInteger(server?.report_interval, ALLOWED_REPORT_INTERVALS, 60);
+  if (collectInterval > 0 && reportInterval < collectInterval) reportInterval = 60;
+
+  const resetNumber = typeof server?.reset_day === 'number'
+    ? server.reset_day
+    : Number(server?.reset_day);
+  const resetDay = Number.isInteger(resetNumber) && resetNumber >= 0 && resetNumber <= 31
+    ? resetNumber
+    : 1;
+
+  const customCt = sanitizePingNode(server?.custom_ct || settings?.custom_ct || '');
+  const customCu = sanitizePingNode(server?.custom_cu || settings?.custom_cu || '');
+  const customCm = sanitizePingNode(server?.custom_cm || settings?.custom_cm || '');
+  const customBd = sanitizePingNode(server?.custom_bd || settings?.custom_bd || '');
+  const networkInterface = sanitizeNetworkInterfaces(server?.interface || '');
+
+  return {
+    collect_interval: collectInterval,
+    report_interval: reportInterval,
+    reset_day: resetDay,
+    custom_ct: customCt,
+    custom_cu: customCu,
+    custom_cm: customCm,
+    custom_bd: customBd,
+    interface: networkInterface,
+    schema_version: AGENT_CONFIG_SCHEMA_VERSION
+  };
+}
+
+export function serializeAgentConfig(config) {
+  return `collect_interval=${config.collect_interval}` +
+    `&report_interval=${config.report_interval}` +
+    `&reset_day=${config.reset_day}` +
+    `&schema_version=${config.schema_version}` +
+    `&custom_ct=${config.custom_ct}` +
+    `&custom_cu=${config.custom_cu}` +
+    `&custom_cm=${config.custom_cm}` +
+    `&custom_bd=${config.custom_bd}` +
+    `&interface=${config.interface}`;
+}
+
+export function serializeCorrection(correction) {
+  if (correction === null || correction === undefined) return '';
+  return `&rx_correction=${correction.rx_correction}` +
+    `&tx_correction=${correction.tx_correction}`;
+}
+
+export async function describeAgentConfig(server, settings = null) {
+  const config = buildAgentConfig(server, settings);
+  const serialized = serializeAgentConfig(config);
+  const md5 = await md5Hash(serialized);
+
+  const hasCorrection = server?.rx_correction != null || server?.tx_correction != null;
+  let correction = null;
+  if (hasCorrection) {
+    correction = {
+      rx_correction: normalizeTrafficCorrection(server.rx_correction),
+      tx_correction: normalizeTrafficCorrection(server.tx_correction)
+    };
+  }
+
+  return { config, serialized, md5, correction };
+}
